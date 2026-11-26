@@ -1,0 +1,26 @@
+spring:
+  application:
+    name: capacity-reservation
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate          # 스키마는 Flyway가 만든다. JPA는 맞는지만 확인
+    properties:
+      hibernate.jdbc.time_zone: UTC
+  datasource:
+    hikari:
+      maximum-pool-size: 20       # 락을 기다리는 동안에도 연결을 쥐고 있으므로 동시 요청 수보다 넉넉히
+
+reservation:
+  retry:
+    max-attempts: 3               # 데드락 · 직렬화 실패일 때만 다시 시도
+    base-backoff: 20ms
+  demo:                           # 경쟁 상황을 재현하기 위한 인위적 지연(운영에서는 0)
+    check-to-write-delay: 0ms
+    between-locks-delay: 0ms
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics
