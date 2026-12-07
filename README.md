@@ -62,13 +62,54 @@ SELECT id FROM resource WHERE id IN (:ids) ORDER BY id FOR UPDATE
 - **취소는 잠그지 않습니다.** 용량을 늘리는 방향이라 동시에 일어나도 규칙이 깨지지 않습니다.
 - 전략별 결과와 재시도 원인은 Micrometer 카운터로 셉니다(`/actuator/metrics/reservation.requests`, `reservation.transient.failures`).
 
+## 상세 화면 — 장애가 페이지 전체로 번지지 않게
+
+`GET /api/resources/{id}/detail` 은 상품 상세 페이지처럼 여러 출처의 데이터를 한 화면에 모읍니다. 어느 한 곳이 느려지거나 죽어도 **그 칸만 비우고 나머지는 응답**합니다.
+
+```mermaid
+flowchart LR
+    API["GET /detail"] -->|필수| DB[(자원 기본 정보)]
+    API -->|동시에| U["사용 현황<br/>Redis 캐시 30초"]
+    API -->|동시에| R["평점 서비스<br/>타임아웃 · 서킷 브레이커"]
+    API -->|동시에| P["가격 서비스<br/>타임아웃 · 서킷 브레이커"]
+    R -. 실패 .-> RL["마지막 정상값(STALE)"]
+    P -. 실패 .-> PX["칸 비움(UNAVAILABLE)"]
+```
+
+| 칸 | 정상 | 실패하면 | 이유 |
+|---|---|---|---|
+| 기본 정보(DB) | 필수 | 404 | 이게 없으면 페이지 자체가 없다 |
+| 사용 현황 | Redis 캐시(30초) | Redis 장애 → DB로 우회, DB 장애 → 칸 비움 | 읽기가 많아 캐시. **예약 판정은 캐시를 보지 않고 늘 DB + 락** |
+| 평점(외부) | 타임아웃 300ms + 서킷 브레이커 | 마지막 정상값을 `STALE`로 | 조금 옛 평점은 보여 줘도 괜찮다 |
+| 가격(외부) | 타임아웃 300ms + 서킷 브레이커 | 칸 비움(`UNAVAILABLE`) | **옛 가격은 잘못된 결제로 이어질 수 있어 보여 주지 않는다** |
+
+- **타임아웃**: 상대가 느려지면 우리 스레드 · 연결이 묶여 같이 느려집니다. 기다림을 잘라 장애가 넘어오지 않게 합니다.
+- **서킷 브레이커**(Resilience4j): 최근 호출의 실패율이 기준을 넘으면 서킷을 열어 **아예 부르지 않고 바로 대체값**을 냅니다. 일정 시간 뒤 몇 번만 시험해 회복을 확인합니다. 4xx(없는 자원)는 상대 고장이 아니라서 실패율에 넣지 않습니다.
+- **페이지 시간 예산**(800ms): 세 칸을 가상 스레드로 동시에 부르고, 예산이 지나면 늦은 칸을 비우고 응답합니다.
+- **캐시 무효화는 커밋 뒤 삭제**: 예약 · 취소가 커밋된 뒤 이벤트로 그 날짜 캐시를 지웁니다. 커밋 전에 지우면 그 틈에 옛 값이 다시 들어갈 수 있고, 값을 고쳐 넣으면 동시 갱신 순서에 따라 옛 값이 남을 수 있어서입니다. 남는 틈은 TTL이 막습니다.
+- **캐시 장애 격리**: Redis 오류는 `LoggingCacheErrorHandler`로 기록만 하고 DB로 우회합니다. Redis 타임아웃도 200ms로 짧게 둡니다.
+
+| 테스트 | 검증 (Docker 없이, 테스트 안에서 진짜 HTTP 서버로 장애를 흉내 냄) |
+|---|---|
+| `GuardedClientTest` | 3초 걸리는 응답을 300ms에 끊고 마지막 정상값을 STALE로 · 실패가 쌓이면 서킷이 열려 **서버 호출 0회** · 대기 뒤 시험 1번 성공하면 닫힘 · 404는 실패로 세지 않음 |
+| `ResourceDetailServiceTest` | 평점이 죽어도 나머지 칸 응답 · 의존이 멈춰도 **페이지 예산 안에 응답** · 사용 현황 실패해도 페이지 유지 |
+| `UsageCacheEvictorTest` | 예약이 걸친 날짜 · 자원의 캐시만 지움(자정 경계 포함) |
+| `UsageCacheIntegrationTest` | 실제 PostgreSQL + Redis: 첫 조회가 Redis에 들어가고, 예약 커밋 뒤 지워져 새 값이 보임 |
+
+```bash
+# 가짜 외부 서비스에 장애 주입(로컬 시연용 /fake/**)
+curl -X PUT localhost:8080/fake/chaos/rating -H 'Content-Type: application/json' -d '{"delayMs":2000,"failureRate":0}'
+curl -s localhost:8080/api/resources/1/detail          # rating 칸만 STALE/UNAVAILABLE, 나머지는 정상
+curl -s localhost:8080/api/ops/circuit-breakers         # {"rating":"OPEN", ...}
+```
+
 ## 실행
 
 필요한 것: Java 21, Docker
 
 ```bash
-./gradlew test      # Testcontainers가 PostgreSQL을 띄워 전체 테스트
-./gradlew bootRun   # compose.yaml의 PostgreSQL을 자동으로 띄우고 8080 포트로 실행
+./gradlew test      # Testcontainers가 PostgreSQL · Redis를 띄워 전체 테스트
+./gradlew bootRun   # compose.yaml의 PostgreSQL · Redis를 자동으로 띄우고 8080 포트로 실행
 ```
 
 ```bash
@@ -91,10 +132,11 @@ curl -s -X DELETE localhost:8080/api/reservations/1
 
 ## 기술
 
-Java 21 · Spring Boot 4.2 · Spring Data JPA (Hibernate 7) · PostgreSQL 17 · Flyway · Testcontainers · Micrometer
+Java 21 · Spring Boot 4.2 · Spring Data JPA (Hibernate 7) · PostgreSQL 17 · Redis 7 · Resilience4j · Flyway · Testcontainers · Micrometer
 
 ## 다음 단계
 
 - [x] 1단계 — 잠금 전략 비교와 동시성 테스트
-- [ ] 2단계 — 예약 확정을 외부 시스템 승인으로: Outbox로 이벤트 발행, Kafka 결과 소비(멱등), 결과를 놓쳐도 스윕으로 대조
-- [ ] 3단계 — k6 부하 테스트: 전략별 처리량 · 지연(p95) · 실패율 비교와 결과 정리
+- [x] 2단계 — 상세 화면 장애 격리: Redis 캐시 · 타임아웃 · 서킷 브레이커 · 페이지 시간 예산
+- [ ] 3단계 — 예약 확정을 외부 시스템 승인으로: Outbox로 이벤트 발행, Kafka 결과 소비(멱등), 결과를 놓쳐도 스윕으로 대조
+- [ ] 4단계 — k6 부하 테스트: 전략별 처리량 · 지연(p95) · 실패율, 상세 화면 캐시 적중 · 의존 장애 시 지연 비교
