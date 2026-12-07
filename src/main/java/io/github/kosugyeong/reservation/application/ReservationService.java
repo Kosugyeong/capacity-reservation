@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -36,11 +37,15 @@ public class ReservationService {
 
 	private final TransactionTemplate serializable;
 
+	private final ApplicationEventPublisher events;
+
 	ReservationService(ReservationWriter writer, ReservationRepository reservations, ReservationMetrics metrics,
-			ReservationProperties properties, PlatformTransactionManager transactionManager) {
+			ReservationProperties properties, PlatformTransactionManager transactionManager,
+			ApplicationEventPublisher events) {
 		this.writer = writer;
 		this.reservations = reservations;
 		this.metrics = metrics;
+		this.events = events;
 		this.retry = properties.retry();
 		this.readCommitted = template(transactionManager, TransactionDefinition.ISOLATION_READ_COMMITTED);
 		this.serializable = template(transactionManager, TransactionDefinition.ISOLATION_SERIALIZABLE);
@@ -52,6 +57,8 @@ public class ReservationService {
 			try {
 				ReservationView created = transaction.execute(status -> writer.write(command, strategy));
 				metrics.outcome(strategy, "success");
+				// 트랜잭션 바깥(커밋 뒤)에서 알린다. 롤백된 예약 때문에 캐시를 지우는 일이 없다
+				events.publishEvent(ReservationChangedEvent.of(created));
 				return created;
 			}
 			catch (CapacityExceededException e) {
@@ -79,7 +86,12 @@ public class ReservationService {
 
 	/** 취소는 자원 락을 잡지 않는다. 용량을 늘리는 방향이라 동시에 일어나도 규칙이 깨지지 않는다. */
 	public void cancel(long id) {
-		readCommitted.executeWithoutResult(status -> find(id).cancel());
+		ReservationView cancelled = readCommitted.execute(status -> {
+			Reservation reservation = find(id);
+			reservation.cancel();
+			return ReservationView.from(reservation);
+		});
+		events.publishEvent(ReservationChangedEvent.of(cancelled));
 	}
 
 	private Reservation find(long id) {
